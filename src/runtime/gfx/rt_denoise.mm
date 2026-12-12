@@ -5,8 +5,10 @@
 #import <MetalFX/MetalFX.h>
 #include <simd/simd.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "runtime/gfx/gpu_timer.h"
@@ -31,6 +33,10 @@ struct RtDenoiseMaskParams {
   uint2 size;
   float sky_distance;
   uint hit;
+};
+struct RtDenoiseDownParams {
+  uint2 in_size;
+  uint2 out_size;
 };
 // Texel of t at pixel gid of a size-sized grid (nearest, scaled).
 template <typename T>
@@ -90,6 +96,17 @@ kernel void rt_denoise_masks_cs(constant RtDenoiseMaskParams& p [[buffer(0)]],
   const uint n = simd_sum(moved ? 1u : 0u);
   if (simd_is_first() && n) atomic_fetch_add_explicit(counts, n, memory_order_relaxed);
 }
+// The lit scene (in_size) bilinearly at the input size (out_size): each
+// output texel's centre mapped to the source.
+kernel void rt_denoise_down_cs(constant RtDenoiseDownParams& p [[buffer(0)]],
+                               texture2d<float, access::read> src [[texture(0)]],
+                               texture2d<float, access::write> dst [[texture(1)]],
+                               sampler samp [[sampler(0)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+  if (gid.x >= p.out_size.x || gid.y >= p.out_size.y) return;
+  const float2 uv = (float2(gid) + 0.5) / float2(p.out_size);
+  dst.write(src.sample(samp, uv), gid);
+}
 )";
 
 struct RtDenoiseMaskParams {
@@ -98,6 +115,25 @@ struct RtDenoiseMaskParams {
   uint32_t hit;
 };
 static_assert(sizeof(RtDenoiseMaskParams) == 16, "kRtDenoiseMsl's RtDenoiseMaskParams");
+
+struct RtDenoiseDownParams {
+  uint32_t in_size[2];
+  uint32_t out_size[2];
+};
+static_assert(sizeof(RtDenoiseDownParams) == 16, "kRtDenoiseMsl's RtDenoiseDownParams");
+
+// RECOMP_RT_DENOISE_SCALE: a finite number wholly consumed, clamped to
+// [lo, 1] (lo the least input scale MetalFX takes; unusable where none
+// above 0); unset or garbage leaves 1 (today's behaviour).
+float DenoiseInputScale(float lo) {
+  const char* e = std::getenv("RECOMP_RT_DENOISE_SCALE");
+  if (!e || !*e) return 1.0f;
+  char* end = nullptr;
+  const double d = std::strtod(e, &end);
+  if (!end || end == e || *end != '\0' || !std::isfinite(d)) return 1.0f;
+  const double l = std::isfinite(lo) && lo > 0.0f && lo <= 1.0f ? double(lo) : 1.0;
+  return float(std::clamp(d, l, 1.0));
+}
 
 id<MTLTexture> PrivateTexture(id<MTLDevice> dev, MTLPixelFormat pf, uint32_t w, uint32_t h, MTLTextureUsage usage) {
   MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf
@@ -186,9 +222,11 @@ bool RtDenoiseSupported(id<MTLDevice> dev, std::string* why, float* min_scale, f
 }
 
 std::unique_ptr<RtDenoiser> RtDenoiser::Make(id<MTLDevice> dev, std::string* why) {
-  if (!RtDenoiseSupported(dev, why)) return nullptr;
+  float lo = 0, hi = 0;
+  if (!RtDenoiseSupported(dev, why, &lo, &hi)) return nullptr;
   auto m = std::make_unique<RtDenoiser>();
   m->dev_ = dev;
+  m->scale_ = DenoiseInputScale(lo);
   NSError* err = nil;
   id<MTLLibrary> lib = [dev newLibraryWithSource:@(kRtDenoiseMsl) options:nil error:&err];
   if (lib) {
@@ -197,24 +235,39 @@ std::unique_ptr<RtDenoiser> RtDenoiser::Make(id<MTLDevice> dev, std::string* why
     if (m->guide_pipe_)
       m->mask_pipe_ = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"rt_denoise_masks_cs"]
                                                          error:&err];
+    if (m->mask_pipe_)
+      m->down_pipe_ = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"rt_denoise_down_cs"]
+                                                         error:&err];
   }
-  if (!m->guide_pipe_ || !m->mask_pipe_) {
-    if (why) *why = std::string("its kernels: ") + err.localizedDescription.UTF8String;
+  if (m->down_pipe_) {
+    MTLSamplerDescriptor* ssd = [MTLSamplerDescriptor new];
+    ssd.minFilter = MTLSamplerMinMagFilterLinear;
+    ssd.magFilter = MTLSamplerMinMagFilterLinear;
+    ssd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    ssd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    m->down_sampler_ = [dev newSamplerStateWithDescriptor:ssd];
+  }
+  if (!m->guide_pipe_ || !m->mask_pipe_ || !m->down_pipe_ || !m->down_sampler_) {
+    if (why && err) *why = std::string("its kernels: ") + err.localizedDescription.UTF8String;
     return nullptr;
   }
   return m;
 }
 
 bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_distance, std::vector<id>* retired) {
+  // w/h are the output size; the input size follows from the scale fixed
+  // at Make, so the same w/h means the same input (the early-out).
   if (scaler_ && w == set_.w && h == set_.h && color == color_ && hit_distance == set_.hit_on) return true;
   if (retired)
     for (id o : {scaler_, (id)motion_, (id)depth_, (id)albedo_, (id)normal_, (id)roughness_, (id)specular_, (id)hit_,
-                 (id)reactive_, (id)depth_lit_})
+                 (id)reactive_, (id)depth_lit_, (id)color_in_})
       if (o) retired->push_back(o);
   scaler_ = nil;
-  motion_ = depth_ = albedo_ = normal_ = roughness_ = specular_ = hit_ = reactive_ = depth_lit_ = nil;
+  motion_ = depth_ = albedo_ = normal_ = roughness_ = specular_ = hit_ = reactive_ = depth_lit_ = color_in_ = nil;
   set_ = Set{};
   if (!w || !h) return false;
+  const uint32_t iw = std::max(1u, uint32_t(std::lround(double(w) * double(scale_))));
+  const uint32_t ih = std::max(1u, uint32_t(std::lround(double(h) * double(scale_))));
   if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, *)) {
     MTLFXTemporalDenoisedScalerDescriptor* sd = [MTLFXTemporalDenoisedScalerDescriptor new];
     sd.colorTextureFormat = color;
@@ -232,12 +285,14 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
     sd.transparencyOverlayTextureEnabled = NO;
     sd.autoExposureEnabled = YES;
     sd.outputTextureFormat = color;
-    sd.inputWidth = sd.outputWidth = w;
-    sd.inputHeight = sd.outputHeight = h;
+    sd.inputWidth = iw;
+    sd.inputHeight = ih;
+    sd.outputWidth = w;
+    sd.outputHeight = h;
     id<MTLFXTemporalDenoisedScaler> sc = [sd newTemporalDenoisedScalerWithDevice:dev_];
     if (!sc) {
-      std::fprintf(stderr, "gfx: MetalFX's denoiser for %ux%u (pixel format %lu) could not be made\n", w, h,
-                   (unsigned long)color);
+      std::fprintf(stderr, "gfx: MetalFX's denoiser for input %ux%u -> output %ux%u (pixel format %lu) could not be made\n",
+                   iw, ih, w, h, (unsigned long)color);
       return false;
     }
     MTLTextureUsage reactive_usage;
@@ -246,19 +301,22 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
     else
       reactive_usage = sc.reactiveTextureUsage;
     const MTLTextureUsage rw = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
-    motion_ = PrivateTexture(dev_, MTLPixelFormatRG16Float, w, h,
+    motion_ = PrivateTexture(dev_, MTLPixelFormatRG16Float, iw, ih,
                              MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | sc.motionTextureUsage);
-    depth_ = PrivateTexture(dev_, MTLPixelFormatDepth32Float, w, h,
+    depth_ = PrivateTexture(dev_, MTLPixelFormatDepth32Float, iw, ih,
                             MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | sc.depthTextureUsage);
-    albedo_ = PrivateTexture(dev_, MTLPixelFormatRGBA16Float, w, h, rw | sc.diffuseAlbedoTextureUsage);
-    normal_ = PrivateTexture(dev_, MTLPixelFormatRGBA16Float, w, h, rw | sc.normalTextureUsage);
-    roughness_ = PrivateTexture(dev_, MTLPixelFormatR16Float, w, h, rw | sc.roughnessTextureUsage);
-    specular_ = PrivateTexture(dev_, MTLPixelFormatRGBA16Float, w, h, rw | sc.specularAlbedoTextureUsage);
-    hit_ = PrivateTexture(dev_, MTLPixelFormatR16Float, w, h, rw | sc.specularHitDistanceTextureUsage);
-    reactive_ = PrivateTexture(dev_, MTLPixelFormatR8Unorm, w, h, rw | reactive_usage);
-    depth_lit_ = PrivateTexture(dev_, MTLPixelFormatR32Float, w, h, rw);
+    albedo_ = PrivateTexture(dev_, MTLPixelFormatRGBA16Float, iw, ih, rw | sc.diffuseAlbedoTextureUsage);
+    normal_ = PrivateTexture(dev_, MTLPixelFormatRGBA16Float, iw, ih, rw | sc.normalTextureUsage);
+    roughness_ = PrivateTexture(dev_, MTLPixelFormatR16Float, iw, ih, rw | sc.roughnessTextureUsage);
+    specular_ = PrivateTexture(dev_, MTLPixelFormatRGBA16Float, iw, ih, rw | sc.specularAlbedoTextureUsage);
+    hit_ = PrivateTexture(dev_, MTLPixelFormatR16Float, iw, ih, rw | sc.specularHitDistanceTextureUsage);
+    reactive_ = PrivateTexture(dev_, MTLPixelFormatR8Unorm, iw, ih, rw | reactive_usage);
+    depth_lit_ = PrivateTexture(dev_, MTLPixelFormatR32Float, iw, ih, rw);
+    // The downsampled colour MetalFX reads (only below a scale of 1, where
+    // the input is smaller than the lit scene).
+    if (iw != w || ih != h) color_in_ = PrivateTexture(dev_, color, iw, ih, rw | sc.colorTextureUsage);
     if (!motion_ || !depth_ || !albedo_ || !normal_ || !roughness_ || !specular_ || !hit_ || !reactive_ ||
-        !depth_lit_)
+        !depth_lit_ || ((iw != w || ih != h) && !color_in_))
       return false;
     color_usage_ = sc.colorTextureUsage;
     output_usage_ = sc.outputTextureUsage;
@@ -274,11 +332,18 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
     set_.hit = hit_;
     set_.reactive = reactive_;
     set_.depth_lit = depth_lit_;
+    set_.color_in = color_in_;
     set_.w = w;
     set_.h = h;
+    set_.iw = iw;
+    set_.ih = ih;
     set_.hit_on = hit_distance;
-    std::fprintf(stderr, "gfx: MetalFX's denoiser %ux%u (pixel format %lu)%s\n", w, h, (unsigned long)color,
-                 hit_distance ? ", with the reflections' hit distance" : "");
+    if (scale_ < 1.0f)
+      std::fprintf(stderr, "gfx: MetalFX's denoiser input %ux%u -> output %ux%u (pixel format %lu)%s\n", iw, ih, w, h,
+                   (unsigned long)color, hit_distance ? ", with the reflections' hit distance" : "");
+    else
+      std::fprintf(stderr, "gfx: MetalFX's denoiser %ux%u (pixel format %lu)%s\n", w, h, (unsigned long)color,
+                   hit_distance ? ", with the reflections' hit distance" : "");
     return true;
   }
   return false;
@@ -292,9 +357,16 @@ id<MTLTexture> RtDenoiser::NewOutput(MTLTextureUsage extra) const {
 void RtDenoiser::EncodeGuides(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTexture> albedo, id<MTLTexture> normal,
                               id<MTLTexture> surface, id<MTLTexture> depth, const RtDenoiseGuideParams& p) const {
   if (!t.scaler || !albedo || !normal || !surface || !depth) return;
+  const uint32_t iw = t.iw ? t.iw : t.w, ih = t.ih ? t.ih : t.h;
+  if (!iw || !ih) return;
   RtDenoiseGuideParams q = p;
-  q.size[0] = t.w;
-  q.size[1] = t.h;
+  q.size[0] = iw;
+  q.size[1] = ih;
+  // The jitter in input pixels (p's is the scene's, in output pixels).
+  if (t.w && t.h) {
+    q.jitter[0] *= float(iw) / float(t.w);
+    q.jitter[1] *= float(ih) / float(t.h);
+  }
   id<MTLComputeCommandEncoder> e = TimedCompute(cmd, "denoise guides");
   [e setComputePipelineState:guide_pipe_];
   [e setBytes:&q length:sizeof q atIndex:0];
@@ -307,14 +379,16 @@ void RtDenoiser::EncodeGuides(id<MTLCommandBuffer> cmd, const Set& t, id<MTLText
   [e setTexture:t.roughness atIndex:6];
   [e setTexture:t.specular atIndex:7];
   [e setTexture:t.depth_lit atIndex:8];
-  [e dispatchThreads:MTLSizeMake(t.w, t.h, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+  [e dispatchThreads:MTLSizeMake(iw, ih, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
   [e endEncoding];
 }
 
 void RtDenoiser::EncodeMasks(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTexture> depth, id<MTLTexture> hit,
                              id<MTLBuffer> counts, size_t offset) const {
   if (!t.scaler || !depth || !counts) return;
-  RtDenoiseMaskParams q{{t.w, t.h}, kRtReflectionSkyDistance, t.hit_on && hit ? 1u : 0u};
+  const uint32_t iw = t.iw ? t.iw : t.w, ih = t.ih ? t.ih : t.h;
+  if (!iw || !ih) return;
+  RtDenoiseMaskParams q{{iw, ih}, kRtReflectionSkyDistance, t.hit_on && hit ? 1u : 0u};
   id<MTLComputeCommandEncoder> e = TimedCompute(cmd, "denoise mask");
   [e setComputePipelineState:mask_pipe_];
   [e setBytes:&q length:sizeof q atIndex:0];
@@ -324,7 +398,23 @@ void RtDenoiser::EncodeMasks(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTextu
   [e setTexture:q.hit ? hit : t.roughness atIndex:2];  // (unread without one)
   [e setTexture:t.reactive atIndex:3];
   [e setTexture:t.hit atIndex:4];
-  [e dispatchThreads:MTLSizeMake(t.w, t.h, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+  [e dispatchThreads:MTLSizeMake(iw, ih, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+  [e endEncoding];
+}
+
+void RtDenoiser::EncodeDownsample(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTexture> color) const {
+  // At a scale of 1 there is no color_in (the lit scene is the input).
+  if (!t.color_in || !color || !down_pipe_ || !down_sampler_) return;
+  const uint32_t iw = t.iw ? t.iw : t.w, ih = t.ih ? t.ih : t.h;
+  if (!iw || !ih || (iw == t.w && ih == t.h)) return;
+  RtDenoiseDownParams q{{uint32_t(color.width), uint32_t(color.height)}, {iw, ih}};
+  id<MTLComputeCommandEncoder> e = TimedCompute(cmd, "denoise down");
+  [e setComputePipelineState:down_pipe_];
+  [e setBytes:&q length:sizeof q atIndex:0];
+  [e setTexture:color atIndex:0];
+  [e setTexture:t.color_in atIndex:1];
+  [e setSamplerState:down_sampler_ atIndex:0];
+  [e dispatchThreads:MTLSizeMake(iw, ih, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
   [e endEncoding];
 }
 
