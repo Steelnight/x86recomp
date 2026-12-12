@@ -2404,7 +2404,7 @@ class MetalDevice final : public Device {
         if (const char* e = std::getenv("RECOMP_RT_OCCLUSION_RAYS"); e && *e) {
           char* end = nullptr;
           const long v = std::strtol(e, &end, 10);
-          if (end && *end == '\0' && v >= 1) ao_rays_ = std::min(uint32_t(v), 16u);
+          if (end && *end == '\0' && v >= 1) ao_rays_ = uint32_t(std::min(v, 16L));
         }
         WarnF("gfx: ray-traced ambient occlusion: %s (%.1f units, %u rays a sample)\n",
               occluder_ ? "on" : "not available", double(ao_radius_), ao_rays_);
