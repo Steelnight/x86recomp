@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 
 #include "runtime/gfx/gpu_timer.h"
@@ -1070,7 +1071,10 @@ static float ReflSparseSpec() {
     if (!e || !*e) return kRtReflectionSparseSpec;
     char* end = nullptr;
     const double d = std::strtod(e, &end);
-    return end && *end == '\0' && std::isfinite(d) && d >= 0.0 ? float(d) : kRtReflectionSparseSpec;
+    return end && *end == '\0' && std::isfinite(d) && d >= 0.0 &&
+                   d <= double(std::numeric_limits<float>::max())
+               ? float(d)
+               : kRtReflectionSparseSpec;
   }();
   return v;
 }
