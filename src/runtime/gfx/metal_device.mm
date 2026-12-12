@@ -2399,8 +2399,15 @@ class MetalDevice final : public Device {
       if (shadow_masker_ && c.occlusion_radius > 0.0f) {
         occluder_ = RtOccluder::Make(dev_);
         ao_radius_ = c.occlusion_radius;
-        WarnF("gfx: ray-traced ambient occlusion: %s (%.1f units)\n", occluder_ ? "on" : "not available",
-              double(ao_radius_));
+        // RECOMP_RT_OCCLUSION_RAYS: rays a traced sample (1 to 16, default
+        // kRtOcclusionRays; garbage leaves the default).
+        if (const char* e = std::getenv("RECOMP_RT_OCCLUSION_RAYS"); e && *e) {
+          char* end = nullptr;
+          const long v = std::strtol(e, &end, 10);
+          if (end && *end == '\0' && v >= 1) ao_rays_ = std::min(uint32_t(v), 16u);
+        }
+        WarnF("gfx: ray-traced ambient occlusion: %s (%.1f units, %u rays a sample)\n",
+              occluder_ ? "on" : "not available", double(ao_radius_), ao_rays_);
       }
       // The local lights lit by the device (RayManyLights; with the
       // masks' counters).
@@ -5095,6 +5102,7 @@ class MetalDevice final : public Device {
     op.frame = uint32_t(shadow_frames_);
     op.stride = jittered ? RtLightStride(kRtOcclusionBlock) : 0;
     op.radius = ao_radius_;
+    op.rays = ao_rays_;
     __unsafe_unretained id<MTLTexture> out = ao_out_;
     __unsafe_unretained id<MTLBuffer> counts = shadow_counts_[slot_];
     const RtOccluder* oc = occluder_.get();
@@ -10855,6 +10863,7 @@ void main() {
   uint64_t bounce_cam_frame_ = 0;  // BounceFor ran this presented frame; traced
   std::unique_ptr<RtOccluder> occluder_;
   float ao_radius_ = 0.0f;
+  uint32_t ao_rays_ = kRtOcclusionRays;  // RECOMP_RT_OCCLUSION_RAYS
   id<MTLTexture> ao_out_ = nil;
   __unsafe_unretained id<MTLTexture> rt_ao_ = nil;
   struct AoMemo {

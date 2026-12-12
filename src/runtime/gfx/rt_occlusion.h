@@ -35,7 +35,10 @@ namespace recomp::gfx {
 
 // (One ray at 1 pixel in 16; 2 at 1 in 4 before: incoherent rays in a
 // city's scene cost several times a shadow ray, 4.6 ms a frame for 2.4 M
-// at 3440 x 1440.)
+// at 3440 x 1440. RECOMP_RT_OCCLUSION_RAYS sets RtOcclusionParams::rays
+// (1 to 16, default this) for the playtest the noise asks for; tracing
+// the block's samples through rt_accumulate.h over frames is the other
+// half, not yet wired.)
 inline constexpr uint32_t kRtOcclusionRays = 1;  // rays a traced sample
 inline constexpr uint32_t kRtOcclusionBlock = 4;
 
@@ -47,8 +50,9 @@ struct RtOcclusionParams {
   uint32_t stride;     // RtLightStride(kRtOcclusionBlock), or 0: every block's top-left pixel
   float radius;        // world units
   uint32_t normals;    // 1: a normal texture bound (xyz as unorm)
+  uint32_t rays;       // a traced sample's rays (kRtOcclusionRays, or 0 for it)
 };
-static_assert(sizeof(RtOcclusionParams) == 32, "kRtOcclusionMsl's RtOcclusionParams");
+static_assert(sizeof(RtOcclusionParams) == 36, "kRtOcclusionMsl's RtOcclusionParams");
 
 extern const char* const kRtOcclusionMsl;
 

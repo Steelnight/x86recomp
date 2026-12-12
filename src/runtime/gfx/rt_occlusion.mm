@@ -15,9 +15,8 @@ struct RtOcclusionParams {
   uint2 size, blocks;
   uint frame, stride;
   float radius;
-  uint normals;
+  uint normals, rays;   // rays: a sample's (kRtOcclusionRays unless set)
 };
-constant uint RT_OCCLUSION_RAYS = 1u;   // (kRtOcclusionRays)
 constant uint RT_OCCLUSION_BLOCK = 4u;  // (kRtOcclusionBlock)
 uint rt_ao_hash(uint x) {
   x ^= x >> 16;
@@ -107,7 +106,7 @@ void rt_ao_trace(D t, texture2d<float, access::read> normals, instance_accelerat
       const float3 tx = normalize(cross(a, n)), ty = cross(n, tx);
       uint h = rt_ao_hash(gid.x * 0x8da6b343u ^ gid.y * 0xd8163841u ^ op.frame * 0x9e3779b9u);
       float open = 0.0;
-      for (uint k = 0u; k < RT_OCCLUSION_RAYS; k++) {
+      for (uint k = 0u; k < op.rays; k++) {
         h = rt_ao_hash(h + k * 0x632be5abu);
         const float u1 = float(h & 0xFFFFu) / 65536.0, u2 = float(h >> 16) / 65536.0;
         // Cosine-weighted: a point of the unit disc lifted onto the hemisphere.
@@ -118,7 +117,7 @@ void rt_ao_trace(D t, texture2d<float, access::read> normals, instance_accelerat
         blocked += hit < op.radius ? 1u : 0u;
         open += hit / op.radius;  // (a blocker at t takes 1 - t / radius of the ray's share)
       }
-      res = float4(open / float(RT_OCCLUSION_RAYS), q);
+      res = float4(open / float(op.rays), q);
       nrm = n;
     }
     out.write(res, tid);
@@ -279,6 +278,7 @@ void RtOccluder::Encode(id<MTLCommandBuffer> cmd, const RtFrame* f, id<MTLTextur
   op.blocks[0] = (w + kRtOcclusionBlock - 1) / kRtOcclusionBlock;
   op.blocks[1] = (h + kRtOcclusionBlock - 1) / kRtOcclusionBlock;
   op.normals = normals ? 1 : 0;
+  if (!op.rays) op.rays = kRtOcclusionRays;
   if (!samples_ || samples_.width != op.blocks[0] || samples_.height != op.blocks[1]) {
     MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
                                                                                   width:op.blocks[0]
