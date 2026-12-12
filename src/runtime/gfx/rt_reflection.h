@@ -128,8 +128,9 @@ inline constexpr float kRtReflectionFillCos = 0.9f;
 // 4 x 4 where the cosine between the view and its normal is at least this
 // (seen from above: the Fresnel term near its least); the others filled
 // from traced neighbours on the same surface (3 x 3, 5 x 5 around), the
-// places taking turns frame by frame. Car paint, glass and every surface
-// with a specular of its own keep the checkerboard.
+// places taking turns frame by frame (RECOMP_RT_REFL_SPARSE_COS/SPEC
+// override the two thresholds in play, defaults these). Car paint, glass
+// and every surface with a specular of its own keep the checkerboard.
 inline constexpr float kRtReflectionSparseCos = 0.4f;
 inline constexpr float kRtReflectionSparseSpec = 0.5f;
 // Wet ground's rays (the stencil's, wetness above 0) are at most this long

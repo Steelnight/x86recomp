@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 
 #include "runtime/gfx/gpu_timer.h"
@@ -1050,6 +1051,28 @@ RtReflectionInputs RtReflectionInputsFor(const RayReflection& r, const float (*c
   return in;
 }
 
+// RECOMP_RT_REFL_SPARSE_COS/SPEC: the sparse wet-ground thresholds above
+// tuned in play (the playtest's A/B); a value not a finite number in
+// range (the cosine in [0, 1], the specular in [0, float max]), garbage
+// included, leaves the default.
+static float EnvThreshold(const char* name, double def, double max) {
+  const char* e = std::getenv(name);
+  if (!e || !*e) return float(def);
+  char* end = nullptr;
+  const double d = std::strtod(e, &end);
+  return end && *end == '\0' && std::isfinite(d) && d >= 0.0 && d <= max ? float(d) : float(def);
+}
+static float ReflSparseCos() {
+  static const float v = EnvThreshold("RECOMP_RT_REFL_SPARSE_COS", kRtReflectionSparseCos, 1.0);
+  return v;
+}
+static float ReflSparseSpec() {
+  static const float v =
+      EnvThreshold("RECOMP_RT_REFL_SPARSE_SPEC", kRtReflectionSparseSpec,
+                   double(std::numeric_limits<float>::max()));
+  return v;
+}
+
 bool RtReflectionParamsFor(const RtFrame& f, uint32_t w, uint32_t h, bool stored_reversed, bool depth_texture,
                            const float jitter[2], const RayReflection& r, const RtReflectionInputs& in, bool wet_on,
                            RtReflectionParams* out) {
@@ -1094,8 +1117,8 @@ bool RtReflectionParamsFor(const RtFrame& f, uint32_t w, uint32_t h, bool stored
   out->parity = 0;
   out->fill_depth = kRtReflectionFillPixels;
   out->fill_cos = kRtReflectionFillCos;
-  out->sparse_cos = kRtReflectionSparseCos;
-  out->sparse_spec = kRtReflectionSparseSpec;
+  out->sparse_cos = ReflSparseCos();
+  out->sparse_spec = ReflSparseSpec();
   out->wet_distance = std::min(kRtReflectionWetDistance, out->max_distance);
   return true;
 }
