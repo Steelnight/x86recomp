@@ -1517,7 +1517,7 @@ class MetalDevice final : public Device {
       if (dn_on_)
         std::snprintf(b, sizeof b,
                       "; MetalFX's denoiser per frame %.2f lit scenes denoised (%.2f history resets, %.0f reactive "
-                      "pixels), %.2f lit scenes no post-process draw read, %.2f render passes ended for its guides",
+                      "input pixels), %.2f lit scenes no post-process draw read, %.2f render passes ended for its guides",
                       double(c.dn_frames) / f, double(c.dn_resets) / f, double(c.dn_reactive) / f,
                       double(c.dn_missed) / f, double(c.dn_splits) / f);
       else
