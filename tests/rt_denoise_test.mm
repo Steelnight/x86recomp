@@ -613,20 +613,41 @@ int DenoiseChecks(const Gpu& g, RtDenoiser* dn) {
 // A reduced input scale (0.75): a second denoiser made at that scale, its
 // inputs at 48 x 48, one frame of a flat scene through guides, masks, the
 // downsample and the denoise into a 64 x 64 output (motion and jitter in
-// input-pixel units), the output finite and around the input's grey.
+// input-pixel units), the output finite and around the input's grey. On a
+// GPU taking no reduced input (the minimum supported scale is 1, as the
+// M5's 1 to 3), the env value clamps to a scale of 1 instead: that clamp
+// is what is checked there (a 1:1 frame is covered by the Runner checks).
 int ScaledChecks(const Gpu& g) {
+  float lo = 0, hi = 0;
+  const bool sup = RtDenoiseSupported(g.dev, nullptr, &lo, &hi);
+  int fails = Check(sup, "scaled: the denoiser is supported here");
+  if (!sup) return fails;
   ::setenv("RECOMP_RT_DENOISE_SCALE", "0.75", 1);
   std::string why;
   std::unique_ptr<RtDenoiser> dn = RtDenoiser::Make(g.dev, &why);
   ::setenv("RECOMP_RT_DENOISE_SCALE", "1", 1);
-  int fails = Check(dn != nullptr, ("the scaled denoiser's kernels" + (dn ? std::string() : ": " + why)).c_str());
+  fails += Check(dn != nullptr, ("the scaled denoiser's kernels" + (dn ? std::string() : ": " + why)).c_str());
   if (!dn) return fails;
   const bool made = dn->Ensure(kW, kH, MTLPixelFormatRGBA16Float, true);
   const RtDenoiser::Set set = dn->Current();
-  char what[200];
-  std::snprintf(what, sizeof what, "scaled scaler: input %ux%u, output %ux%u, colour-in %s", set.iw, set.ih, set.w, set.h,
-                set.color_in ? "made" : "missing");
-  fails += Check(made && set.w == kW && set.h == kH && set.iw == 48 && set.ih == 48 && set.color_in != nil, what);
+  const float scale = dn->Scale();
+  char what[220];
+  if (scale >= 1.0f) {
+    std::snprintf(what, sizeof what,
+                  "scaled input unsupported on this GPU (min scale %.3g): env 0.75 clamped to scale %.3g, input %ux%u, "
+                  "output %ux%u, colour-in %s",
+                  lo, double(scale), set.iw, set.ih, set.w, set.h, set.color_in ? "made" : "none");
+    fails += Check(made && scale == 1.0f && set.w == kW && set.h == kH && set.iw == kW && set.ih == kH &&
+                       set.color_in == nil,
+                   what);
+    return fails;
+  }
+  const uint32_t exp_iw = std::max(1u, uint32_t(std::ceil(double(kW) * double(scale))));
+  const uint32_t exp_ih = std::max(1u, uint32_t(std::ceil(double(kH) * double(scale))));
+  std::snprintf(what, sizeof what, "scaled scaler (min scale %.3g): scale %.3g, input %ux%u, output %ux%u, colour-in %s",
+                lo, double(scale), set.iw, set.ih, set.w, set.h, set.color_in ? "made" : "missing");
+  fails +=
+      Check(made && set.w == kW && set.h == kH && set.iw == exp_iw && set.ih == exp_ih && set.color_in != nil, what);
   if (!made || !set.color_in) return fails;
   id<MTLTexture> color = Texture(g, MTLPixelFormatRGBA16Float, kW, kH, dn->ColorUsage() | MTLTextureUsageShaderRead);
   id<MTLTexture> out = dn->NewOutput(MTLTextureUsageShaderRead);
@@ -649,8 +670,8 @@ int ScaledChecks(const Gpu& g) {
   std::memcpy(f.proj, sc.proj, sizeof f.proj);
   f.depth_reversed = false;
   f.reset = true;
-  f.jitter[0] = 0.25f * 0.75f;   // the scene's jitter (output pixels) at input units
-  f.jitter[1] = -0.125f * 0.75f;
+  f.jitter[0] = 0.25f * scale;   // the scene's jitter (output pixels) at input units
+  f.jitter[1] = -0.125f * scale;
   f.motion_scale[0] = float(set.iw);
   f.motion_scale[1] = float(set.ih);
   const RtDenoiseGuideParams p = GuideParams(sc, 0.25f, -0.125f);
