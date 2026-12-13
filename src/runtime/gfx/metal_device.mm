@@ -6665,8 +6665,13 @@ void main() {
     if (!Invert4(vp_cur_, inv)) return;
     RtDenoiseGuideParams p{};
     for (int i = 0; i < 16; i++) p.inv_view_proj[i] = float(inv[i]);
-    p.jitter[0] = jitter_[0];  // (the scene's draws are jittered: Temporal)
-    p.jitter[1] = jitter_[1];
+    // RECOMP_RT_DENOISE_DECOUPLE_JITTER=1 (A/B experiment): the scene, RT
+    // and TAA keep their jitter, but the denoise's consumers are given
+    // zero — testing whether the guides'/scaler's jitter handling (not
+    // the scene's jittered accumulation diversity, which global
+    // NO_JITTER also removes) is what fights the scaler's history.
+    p.jitter[0] = denoiser_->DecoupleJitter() ? 0.0f : jitter_[0];  // (the scene's draws are jittered: Temporal)
+    p.jitter[1] = denoiser_->DecoupleJitter() ? 0.0f : jitter_[1];
     p.exponent_scale = g.exponent_scale;
     p.spec_scale = g.spec_scale;
     p.fresnel_min = g.fresnel_min;
@@ -6719,8 +6724,9 @@ void main() {
     // output size, scaled to the input; motion values are uv, times the
     // input size).
     const uint32_t iw = set.iw ? set.iw : set.w, ih = set.ih ? set.ih : set.h;
-    f.jitter[0] = jitter_[0] * jitter_sign_[0] * (set.w ? float(iw) / float(set.w) : 1.0f);
-    f.jitter[1] = jitter_[1] * jitter_sign_[1] * (set.h ? float(ih) / float(set.h) : 1.0f);
+    // (Decoupled jitter: zero here too, as in DenoiseGuides.)
+    f.jitter[0] = dn->DecoupleJitter() ? 0.0f : jitter_[0] * jitter_sign_[0] * (set.w ? float(iw) / float(set.w) : 1.0f);
+    f.jitter[1] = dn->DecoupleJitter() ? 0.0f : jitter_[1] * jitter_sign_[1] * (set.h ? float(ih) / float(set.h) : 1.0f);
     f.motion_scale[0] = mv_sign_ * float(iw);
     f.motion_scale[1] = mv_sign_ * float(ih);
     // (The texture traded for: one of the game's the first time, which

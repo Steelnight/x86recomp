@@ -146,6 +146,9 @@ class RtDenoiser {
   float Scale() const { return scale_; }
   // Whether the guides square the roughness (RECOMP_RT_DENOISE_ROUGHNESS_SQUARE=1).
   bool RoughnessSquare() const { return rough_square_; }
+  // Whether the denoise's consumers (guides, scaler) are given zero jitter
+  // though the scene kept it (RECOMP_RT_DENOISE_DECOUPLE_JITTER=1, A/B).
+  bool DecoupleJitter() const { return decoupled_jitter_; }
   // The scaler and its textures for a w x h colour (the output size) of
   // format `color`, with the hit distance input or not (remade, history and
   // all, when any of these changes: the objects let go added to `retired`
@@ -199,6 +202,7 @@ class RtDenoiser {
   float scale_ = 1.0f;       // the input scale (Make's RECOMP_RT_DENOISE_SCALE)
   bool rough_square_ = false;  // Make's RECOMP_RT_DENOISE_ROUGHNESS_SQUARE
   bool no_dilate_ = false;     // Make's RECOMP_RT_DENOISE_NO_DILATE (A/B: no reactive dilation)
+  bool decoupled_jitter_ = false;  // Make's RECOMP_RT_DENOISE_DECOUPLE_JITTER (A/B)
   // The set's owners.
   id scaler_ = nil;
   id<MTLTexture> motion_ = nil, depth_ = nil, albedo_ = nil, normal_ = nil, roughness_ = nil, specular_ = nil,
