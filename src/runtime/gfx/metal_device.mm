@@ -1517,7 +1517,7 @@ class MetalDevice final : public Device {
       if (dn_on_)
         std::snprintf(b, sizeof b,
                       "; MetalFX's denoiser per frame %.2f lit scenes denoised (%.2f history resets, %.0f reactive "
-                      "pixels), %.2f lit scenes no post-process draw read, %.2f render passes ended for its guides",
+                      "input pixels), %.2f lit scenes no post-process draw read, %.2f render passes ended for its guides",
                       double(c.dn_frames) / f, double(c.dn_resets) / f, double(c.dn_reactive) / f,
                       double(c.dn_missed) / f, double(c.dn_splits) / f);
       else
@@ -6596,9 +6596,9 @@ void main() {
     render_scale_ = 1.0f;
     dn_on_ = true;
     std::fprintf(stderr,
-                 "gfx: MetalFX's denoiser on the lit scene before post-processing (input scales %.3g to %.3g; at 1), "
+                 "gfx: MetalFX's denoiser on the lit scene before post-processing (input scales %.3g to %.3g; at %.3g), "
                  "soft sun shadows; it replaces the anti-aliasing asked for\n",
-                 lo, hi);
+                 lo, hi, double(denoiser_->Scale()));
   }
 
   // The denoiser stops for good (why on stderr and in the perf stats): the
@@ -6665,6 +6665,7 @@ void main() {
     p.fresnel_power = g.fresnel_power;
     p.spec_channel = g.spec_channel;
     p.gloss_channel = g.gloss_channel;
+    p.pad[0] = denoiser_->RoughnessSquare() ? 1u : 0u;  // RECOMP_RT_DENOISE_ROUGHNESS_SQUARE
     // (Compute work: the render pass open ends, as a trace's; a pending
     // clear of the depth runs first.)
     end_why_ = PassWhy::Compute;
@@ -6706,10 +6707,14 @@ void main() {
     if (reversed)
       for (int r = 0; r < 4; r++) f.proj[r * 4 + 2] = f.proj[r * 4 + 3] - f.proj[r * 4 + 2];
     f.depth_reversed = reversed;
-    f.jitter[0] = jitter_[0] * jitter_sign_[0];
-    f.jitter[1] = jitter_[1] * jitter_sign_[1];
-    f.motion_scale[0] = mv_sign_ * float(set.w);
-    f.motion_scale[1] = mv_sign_ * float(set.h);
+    // The jitter and motion in input texels (the lit scene's jitter at the
+    // output size, scaled to the input; motion values are uv, times the
+    // input size).
+    const uint32_t iw = set.iw ? set.iw : set.w, ih = set.ih ? set.ih : set.h;
+    f.jitter[0] = jitter_[0] * jitter_sign_[0] * (set.w ? float(iw) / float(set.w) : 1.0f);
+    f.jitter[1] = jitter_[1] * jitter_sign_[1] * (set.h ? float(ih) / float(set.h) : 1.0f);
+    f.motion_scale[0] = mv_sign_ * float(iw);
+    f.motion_scale[1] = mv_sign_ * float(ih);
     // (The texture traded for: one of the game's the first time, which
     // MetalFX may not write; then the outputs alternate.)
     const MTLTextureUsage need = t->tex.usage | dn->OutputUsage();
@@ -6745,7 +6750,14 @@ void main() {
       [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
       [e endEncoding];
       dn->EncodeMasks(cmd_, set, depth, hit, counts, 0);
-      RtDenoiser::EncodeDenoise(cmd_, set, color, out, f);
+      // Below a scale of 1 MetalFX reads the downsampled colour, not the
+      // lit scene (at 1 it reads the lit scene as it is).
+      id<MTLTexture> denoise_color = color;
+      if (dn->Scale() < 1.0f && set.color_in) {
+        dn->EncodeDownsample(cmd_, set, color);
+        denoise_color = set.color_in;
+      }
+      RtDenoiser::EncodeDenoise(cmd_, set, denoise_color, out, f);
     });
     // (Both stay held: one by the texture, the other here.)
     id<MTLTexture> old = t->tex;

@@ -1,17 +1,20 @@
 #pragma once
 // MetalFX's denoiser (MTLFXTemporalDenoisedScaler, Objective-C++) over a
-// deferred renderer's lit scene, at the scene's own size (1:1), before the
-// game's post-processing, while rays are traced (gfx::Device::RayTracing::
-// denoise). Where: the colour target the lighting pass (gfx::RayDenoise,
-// not post_input) draws into is the lit scene; once a frame, before the
-// first draw of a post-process shader the game names that reads that
-// texture (or a whole copy of it), the backend denoises it. Its output
-// takes the texture's place (the two trade places every frame: no copy;
+// deferred renderer's lit scene, at the scene's own size (1:1 by default;
+// RECOMP_RT_DENOISE_SCALE below 1 denoises a 2x2-averaged downsample at
+// that input scale and has MetalFX upscale to the scene's size, cheaper at
+// full size), before the game's post-processing, while rays are traced
+// (gfx::Device::RayTracing::denoise). Where: the colour target the lighting
+// pass (gfx::RayDenoise, not post_input) draws into is the lit scene; once
+// a frame, before the first draw of a post-process shader the game names
+// that reads that texture (or a whole copy of it), the backend denoises
+// it. Its output takes the texture's place (the two trade places every
+// frame: no copy;
 // MetalFX keeps its history itself).
 //
 // What MetalFX is given:
 // - colour: the lit scene as it is then (lighting, and what was drawn over
-//   it since);
+//   it since; at a reduced input scale, a 2x2-averaged downsample of it);
 // - depth and motion: the scene's depth (a Depth32Float copy) and the
 //   camera's motion (previous minus current, in texture coordinates, the
 //   jitter not in it: the camera's matrices are taken without it), as the
@@ -27,7 +30,8 @@
 //   or a ray missed, kRtReflectionSkyDistance: the game's own environment
 //   map, far away);
 // - a reactive mask: 1 where the depth changed between the lighting and the
-//   denoise (people, vehicles, anything drawn forward that writes depth:
+//   denoise or a four-neighbour's did (dilated one pixel: people, vehicles,
+//   anything drawn forward that writes depth:
 //   their pixels have the G-buffer of what is behind them and no motion of
 //   their own, so MetalFX is told to keep no history there), else 0;
 // - the camera split into world to view and view to clip (RtSplitCamera),
@@ -83,10 +87,10 @@ inline float RtDenoiseSpecular(float spec, float cos_view, float spec_scale, flo
 // What the guides' kernel is given (MSL: RtDenoiseGuideParams).
 struct RtDenoiseGuideParams {
   float inv_view_proj[16];  // clip to world (row vectors), the camera without the jitter
-  uint32_t size[2];         // the lit scene's
+  uint32_t size[2];         // the input's (the lit scene's at a scale of 1)
   float jitter[2];          // the scene's shift, pixels right and down
   float exponent_scale, spec_scale, fresnel_min, fresnel_power;
-  uint32_t spec_channel, gloss_channel, pad[2];
+  uint32_t spec_channel, gloss_channel, pad[2];  // pad[0]: square the roughness
 };
 static_assert(sizeof(RtDenoiseGuideParams) == 112, "kRtDenoiseMsl's RtDenoiseGuideParams");
 
@@ -122,16 +126,25 @@ class RtDenoiser {
     // The guides and masks (the kernels'), and the depth at the guides.
     __unsafe_unretained id<MTLTexture> albedo = nil, normal = nil, roughness = nil, specular = nil, hit = nil,
                                        reactive = nil, depth_lit = nil;
-    uint32_t w = 0, h = 0;
+    // The downsampled colour (EncodeDownsample's; nil at an input scale of 1).
+    __unsafe_unretained id<MTLTexture> color_in = nil;
+    uint32_t w = 0, h = 0;    // the output's: the lit scene's size
+    uint32_t iw = 0, ih = 0;  // the input's: w/h at the input scale (the textures above)
     bool hit_on = false;
   };
 
   // Null (why said in *why) where RtDenoiseSupported is false or the
   // kernels do not compile.
   static std::unique_ptr<RtDenoiser> Make(id<MTLDevice> dev, std::string* why);
-  // The scaler and its textures for a w x h colour of format `color`, with
-  // the hit distance input or not (remade, history and all, when any of
-  // these changes: the objects let go added to `retired` where given).
+  // The input scale (RECOMP_RT_DENOISE_SCALE, clamped to what MetalFX
+  // takes; 1 where unset or garbage).
+  float Scale() const { return scale_; }
+  // Whether the guides square the roughness (RECOMP_RT_DENOISE_ROUGHNESS_SQUARE=1).
+  bool RoughnessSquare() const { return rough_square_; }
+  // The scaler and its textures for a w x h colour (the output size) of
+  // format `color`, with the hit distance input or not (remade, history and
+  // all, when any of these changes: the objects let go added to `retired`
+  // where given). Inputs are made at w/h times Scale(), rounded up.
   // False if MetalFX cannot make it (said on stderr).
   bool Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_distance, std::vector<id>* retired = nullptr);
   const Set& Current() const { return set_; }
@@ -147,8 +160,9 @@ class RtDenoiser {
 
   // The guides (one compute encoder) from the G-buffer's `albedo`,
   // `normal` and `surface` (2D, ShaderRead, any size: read at each pixel's
-  // place scaled to theirs), and the scene's depth `depth` (a depth texture
-  // of the set's size, ShaderRead) kept for the reactive mask.
+  // place scaled to theirs), and the scene's depth `depth` (ShaderRead,
+  // any size likewise) kept for the reactive mask. At the set's input size;
+  // `p`'s jitter is in input pixels (scaled from the output's here).
   void EncodeGuides(id<MTLCommandBuffer> cmd, const Set& s, id<MTLTexture> albedo, id<MTLTexture> normal,
                     id<MTLTexture> surface, id<MTLTexture> depth, const RtDenoiseGuideParams& p) const;
   // At the denoise (one compute encoder): the reactive mask, 1 where
@@ -158,18 +172,26 @@ class RtDenoiser {
   // at `counts` + `offset`.
   void EncodeMasks(id<MTLCommandBuffer> cmd, const Set& s, id<MTLTexture> depth, id<MTLTexture> hit,
                    id<MTLBuffer> counts, size_t offset) const;
-  // The denoise of `color` (Ensure's format and size, ColorUsage) into
+  // The downsample of `color` (the lit scene, the set's output size) into
+  // the set's color_in (the input size), 2x2-averaged; a no-op at an input
+  // scale of 1 (no color_in: the lit scene is passed to EncodeDenoise as
+  // it is).
+  void EncodeDownsample(id<MTLCommandBuffer> cmd, const Set& s, id<MTLTexture> color) const;
+  // The denoise of `color` (Ensure's format, ColorUsage; the set's input
+  // size: the lit scene at a scale of 1, its downsample below it) into
   // `out` (NewOutput's), with the set's motion, depth, guides and masks.
   static void EncodeDenoise(id<MTLCommandBuffer> cmd, const Set& s, id<MTLTexture> color, id<MTLTexture> out,
                             const RtDenoiseFrame& f);
 
  private:
   id<MTLDevice> dev_ = nil;
-  id<MTLComputePipelineState> guide_pipe_ = nil, mask_pipe_ = nil;
+  id<MTLComputePipelineState> guide_pipe_ = nil, mask_pipe_ = nil, down_pipe_ = nil;
+  float scale_ = 1.0f;       // the input scale (Make's RECOMP_RT_DENOISE_SCALE)
+  bool rough_square_ = false;  // Make's RECOMP_RT_DENOISE_ROUGHNESS_SQUARE
   // The set's owners.
   id scaler_ = nil;
   id<MTLTexture> motion_ = nil, depth_ = nil, albedo_ = nil, normal_ = nil, roughness_ = nil, specular_ = nil,
-                 hit_ = nil, reactive_ = nil, depth_lit_ = nil;
+                 hit_ = nil, reactive_ = nil, depth_lit_ = nil, color_in_ = nil;
   Set set_;
   MTLPixelFormat color_ = MTLPixelFormatInvalid;
   MTLTextureUsage color_usage_ = 0, output_usage_ = 0;
