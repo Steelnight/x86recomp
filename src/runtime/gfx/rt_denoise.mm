@@ -35,7 +35,6 @@ struct RtDenoiseMaskParams {
   uint hit;
 };
 struct RtDenoiseDownParams {
-  uint2 in_size;
   uint2 out_size;
 };
 // Texel of t at pixel gid of a size-sized grid (nearest, scaled).
@@ -124,16 +123,24 @@ kernel void rt_denoise_masks_cs(constant RtDenoiseMaskParams& p [[buffer(0)]],
   const uint n = simd_sum(moved ? 1u : 0u);
   if (simd_is_first() && n) atomic_fetch_add_explicit(counts, n, memory_order_relaxed);
 }
-// The lit scene (in_size) bilinearly at the input size (out_size): each
-// output texel's centre mapped to the source.
+// The lit scene averaged 2x2 at the input size (out_size): the four source
+// texels around each output texel's mapped centre, clamped at the edges
+// (a single bilinear tap aliases at low scales; above a scale of 1/2 this
+// is a tent-like average of the centre's neighbours, at and below it a box
+// over the footprint's centre). Manual reads, no sampler.
 kernel void rt_denoise_down_cs(constant RtDenoiseDownParams& p [[buffer(0)]],
                                texture2d<float, access::read> src [[texture(0)]],
                                texture2d<float, access::write> dst [[texture(1)]],
-                               sampler samp [[sampler(0)]],
                                uint2 gid [[thread_position_in_grid]]) {
   if (gid.x >= p.out_size.x || gid.y >= p.out_size.y) return;
-  const float2 uv = (float2(gid) + 0.5) / float2(p.out_size);
-  dst.write(src.sample(samp, uv), gid);
+  const uint2 ss = uint2(src.get_width(), src.get_height());
+  const float2 cell = (float2(gid) + 0.5) * float2(ss) / float2(p.out_size);
+  const int2 base = int2(floor(cell - 0.5));
+  const int2 lo = clamp(base, int2(0), int2(ss) - 1);
+  const int2 hi = clamp(base + 1, int2(0), int2(ss) - 1);
+  const float4 c = src.read(uint2(lo.x, lo.y)) + src.read(uint2(hi.x, lo.y)) + src.read(uint2(lo.x, hi.y)) +
+                   src.read(uint2(hi.x, hi.y));
+  dst.write(c * 0.25, gid);
 }
 )";
 
@@ -145,10 +152,9 @@ struct RtDenoiseMaskParams {
 static_assert(sizeof(RtDenoiseMaskParams) == 16, "kRtDenoiseMsl's RtDenoiseMaskParams");
 
 struct RtDenoiseDownParams {
-  uint32_t in_size[2];
   uint32_t out_size[2];
 };
-static_assert(sizeof(RtDenoiseDownParams) == 16, "kRtDenoiseMsl's RtDenoiseDownParams");
+static_assert(sizeof(RtDenoiseDownParams) == 8, "kRtDenoiseMsl's RtDenoiseDownParams");
 
 // RECOMP_RT_DENOISE_SCALE: a finite number wholly consumed, clamped to
 // [lo, 1] (lo the least input scale MetalFX takes; unusable where none
@@ -268,15 +274,9 @@ std::unique_ptr<RtDenoiser> RtDenoiser::Make(id<MTLDevice> dev, std::string* why
       m->down_pipe_ = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"rt_denoise_down_cs"]
                                                          error:&err];
   }
-  if (m->down_pipe_) {
-    MTLSamplerDescriptor* ssd = [MTLSamplerDescriptor new];
-    ssd.minFilter = MTLSamplerMinMagFilterLinear;
-    ssd.magFilter = MTLSamplerMinMagFilterLinear;
-    ssd.sAddressMode = MTLSamplerAddressModeClampToEdge;
-    ssd.tAddressMode = MTLSamplerAddressModeClampToEdge;
-    m->down_sampler_ = [dev newSamplerStateWithDescriptor:ssd];
-  }
-  if (!m->guide_pipe_ || !m->mask_pipe_ || !m->down_pipe_ || !m->down_sampler_) {
+  // The downsample is only needed below a scale of 1 (EncodeDownsample is
+  // a no-op there): its failure matters only then.
+  if (!m->guide_pipe_ || !m->mask_pipe_ || (m->scale_ < 1.0f && !m->down_pipe_)) {
     if (why && err) *why = std::string("its kernels: ") + err.localizedDescription.UTF8String;
     return nullptr;
   }
@@ -433,16 +433,15 @@ void RtDenoiser::EncodeMasks(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTextu
 
 void RtDenoiser::EncodeDownsample(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTexture> color) const {
   // At a scale of 1 there is no color_in (the lit scene is the input).
-  if (!t.color_in || !color || !down_pipe_ || !down_sampler_) return;
+  if (!t.color_in || !color || !down_pipe_) return;
   const uint32_t iw = t.iw ? t.iw : t.w, ih = t.ih ? t.ih : t.h;
   if (!iw || !ih || (iw == t.w && ih == t.h)) return;
-  RtDenoiseDownParams q{{uint32_t(color.width), uint32_t(color.height)}, {iw, ih}};
+  RtDenoiseDownParams q{{iw, ih}};
   id<MTLComputeCommandEncoder> e = TimedCompute(cmd, "denoise down");
   [e setComputePipelineState:down_pipe_];
   [e setBytes:&q length:sizeof q atIndex:0];
   [e setTexture:color atIndex:0];
   [e setTexture:t.color_in atIndex:1];
-  [e setSamplerState:down_sampler_ atIndex:0];
   [e dispatchThreads:MTLSizeMake(iw, ih, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
   [e endEncoding];
 }

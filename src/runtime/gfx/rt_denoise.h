@@ -1,7 +1,7 @@
 #pragma once
 // MetalFX's denoiser (MTLFXTemporalDenoisedScaler, Objective-C++) over a
 // deferred renderer's lit scene, at the scene's own size (1:1 by default;
-// RECOMP_RT_DENOISE_SCALE below 1 denoises a bilinear downsample of it at
+// RECOMP_RT_DENOISE_SCALE below 1 denoises a 2x2-averaged downsample at
 // that input scale and has MetalFX upscale to the scene's size, cheaper at
 // full size), before the game's post-processing, while rays are traced
 // (gfx::Device::RayTracing::denoise). Where: the colour target the lighting
@@ -14,7 +14,7 @@
 //
 // What MetalFX is given:
 // - colour: the lit scene as it is then (lighting, and what was drawn over
-//   it since; at a reduced input scale, a bilinear downsample of it);
+//   it since; at a reduced input scale, a 2x2-averaged downsample of it);
 // - depth and motion: the scene's depth (a Depth32Float copy) and the
 //   camera's motion (previous minus current, in texture coordinates, the
 //   jitter not in it: the camera's matrices are taken without it), as the
@@ -87,7 +87,7 @@ inline float RtDenoiseSpecular(float spec, float cos_view, float spec_scale, flo
 // What the guides' kernel is given (MSL: RtDenoiseGuideParams).
 struct RtDenoiseGuideParams {
   float inv_view_proj[16];  // clip to world (row vectors), the camera without the jitter
-  uint32_t size[2];         // the lit scene's
+  uint32_t size[2];         // the input's (the lit scene's at a scale of 1)
   float jitter[2];          // the scene's shift, pixels right and down
   float exponent_scale, spec_scale, fresnel_min, fresnel_power;
   uint32_t spec_channel, gloss_channel, pad[2];  // pad[0]: square the roughness
@@ -173,7 +173,7 @@ class RtDenoiser {
   void EncodeMasks(id<MTLCommandBuffer> cmd, const Set& s, id<MTLTexture> depth, id<MTLTexture> hit,
                    id<MTLBuffer> counts, size_t offset) const;
   // The downsample of `color` (the lit scene, the set's output size) into
-  // the set's color_in (the input size), bilinear; a no-op at an input
+  // the set's color_in (the input size), 2x2-averaged; a no-op at an input
   // scale of 1 (no color_in: the lit scene is passed to EncodeDenoise as
   // it is).
   void EncodeDownsample(id<MTLCommandBuffer> cmd, const Set& s, id<MTLTexture> color) const;
@@ -186,7 +186,6 @@ class RtDenoiser {
  private:
   id<MTLDevice> dev_ = nil;
   id<MTLComputePipelineState> guide_pipe_ = nil, mask_pipe_ = nil, down_pipe_ = nil;
-  id<MTLSamplerState> down_sampler_ = nil;
   float scale_ = 1.0f;       // the input scale (Make's RECOMP_RT_DENOISE_SCALE)
   bool rough_square_ = false;  // Make's RECOMP_RT_DENOISE_ROUGHNESS_SQUARE
   // The set's owners.
