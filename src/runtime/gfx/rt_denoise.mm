@@ -73,7 +73,9 @@ kernel void rt_denoise_guides_cs(constant RtDenoiseGuideParams& p [[buffer(0)]],
   const float4 s = surface.read(rt_dn_at(surface, gid, p.size));
   const float spec = s[p.spec_channel & 3u], gloss = s[p.gloss_channel & 3u];
   const float e = p.exponent_scale * gloss * gloss;
-  out_roughness.write(half4(half(sqrt(2.0 / (e + 2.0)))), gid);
+  float rough = sqrt(2.0 / (e + 2.0));
+  if (p.pad0 != 0u) rough *= rough;
+  out_roughness.write(half4(half(rough)), gid);
   const float d = depth.read(rt_dn_at(depth, gid, p.size));
   // The view direction at the pixel (D3D9's pixel centre, less the jitter):
   // one unproject at the pixel's depth (the ray's line at fixed x/y passes
@@ -253,6 +255,7 @@ std::unique_ptr<RtDenoiser> RtDenoiser::Make(id<MTLDevice> dev, std::string* why
   auto m = std::make_unique<RtDenoiser>();
   m->dev_ = dev;
   m->scale_ = DenoiseInputScale(lo);
+  if (const char* rs = std::getenv("RECOMP_RT_DENOISE_ROUGHNESS_SQUARE")) m->rough_square_ = *rs == '1';
   NSError* err = nil;
   id<MTLLibrary> lib = [dev newLibraryWithSource:@(kRtDenoiseMsl) options:nil error:&err];
   if (lib) {

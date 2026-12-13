@@ -6665,6 +6665,7 @@ void main() {
     p.fresnel_power = g.fresnel_power;
     p.spec_channel = g.spec_channel;
     p.gloss_channel = g.gloss_channel;
+    p.pad[0] = denoiser_->RoughnessSquare() ? 1u : 0u;  // RECOMP_RT_DENOISE_ROUGHNESS_SQUARE
     // (Compute work: the render pass open ends, as a trace's; a pending
     // clear of the depth runs first.)
     end_why_ = PassWhy::Compute;

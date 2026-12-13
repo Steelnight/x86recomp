@@ -90,7 +90,7 @@ struct RtDenoiseGuideParams {
   uint32_t size[2];         // the lit scene's
   float jitter[2];          // the scene's shift, pixels right and down
   float exponent_scale, spec_scale, fresnel_min, fresnel_power;
-  uint32_t spec_channel, gloss_channel, pad[2];
+  uint32_t spec_channel, gloss_channel, pad[2];  // pad[0]: square the roughness
 };
 static_assert(sizeof(RtDenoiseGuideParams) == 112, "kRtDenoiseMsl's RtDenoiseGuideParams");
 
@@ -139,6 +139,8 @@ class RtDenoiser {
   // The input scale (RECOMP_RT_DENOISE_SCALE, clamped to what MetalFX
   // takes; 1 where unset or garbage).
   float Scale() const { return scale_; }
+  // Whether the guides square the roughness (RECOMP_RT_DENOISE_ROUGHNESS_SQUARE=1).
+  bool RoughnessSquare() const { return rough_square_; }
   // The scaler and its textures for a w x h colour (the output size) of
   // format `color`, with the hit distance input or not (remade, history and
   // all, when any of these changes: the objects let go added to `retired`
@@ -185,7 +187,8 @@ class RtDenoiser {
   id<MTLDevice> dev_ = nil;
   id<MTLComputePipelineState> guide_pipe_ = nil, mask_pipe_ = nil, down_pipe_ = nil;
   id<MTLSamplerState> down_sampler_ = nil;
-  float scale_ = 1.0f;  // the input scale (Make's RECOMP_RT_DENOISE_SCALE)
+  float scale_ = 1.0f;       // the input scale (Make's RECOMP_RT_DENOISE_SCALE)
+  bool rough_square_ = false;  // Make's RECOMP_RT_DENOISE_ROUGHNESS_SQUARE
   // The set's owners.
   id scaler_ = nil;
   id<MTLTexture> motion_ = nil, depth_ = nil, albedo_ = nil, normal_ = nil, roughness_ = nil, specular_ = nil,
