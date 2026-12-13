@@ -38,7 +38,9 @@
 // - the camera split into world to view and view to clip (RtSplitCamera),
 //   the jitter (the scene's shift, pixels right and down), the depth's
 //   direction (reversed where stored so; the projection given reversed
-//   alike), auto exposure, and a history reset on cuts, resizes, the first
+//   alike), exposure pinned at 1 (no auto exposure: it shifted the lit
+//   scene ~+2/255 vs the un-denoised grading in bench A/B), and a history
+//   reset on cuts, resizes, the first
 //   frame and after a frame not denoised.
 // Not used: the denoise strength mask. Its header says 1 marks a pixel the
 // denoiser ignores; Apple's WWDC26 talk says 0 is no denoising and 1 the
