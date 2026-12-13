@@ -144,7 +144,7 @@ class RtDenoiser {
   // The scaler and its textures for a w x h colour (the output size) of
   // format `color`, with the hit distance input or not (remade, history and
   // all, when any of these changes: the objects let go added to `retired`
-  // where given). Inputs are made at w/h times Scale(), rounded.
+  // where given). Inputs are made at w/h times Scale(), rounded up.
   // False if MetalFX cannot make it (said on stderr).
   bool Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_distance, std::vector<id>* retired = nullptr);
   const Set& Current() const { return set_; }

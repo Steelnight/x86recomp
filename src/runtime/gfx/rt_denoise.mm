@@ -156,15 +156,16 @@ struct RtDenoiseDownParams {
 };
 static_assert(sizeof(RtDenoiseDownParams) == 8, "kRtDenoiseMsl's RtDenoiseDownParams");
 
-// RECOMP_RT_DENOISE_SCALE: a finite number wholly consumed, clamped to
-// [lo, 1] (lo the least input scale MetalFX takes; unusable where none
-// above 0); unset or garbage leaves 1 (today's behaviour).
+// RECOMP_RT_DENOISE_SCALE: a positive finite number wholly consumed,
+// clamped to [lo, 1] (lo the least input scale MetalFX takes; unusable
+// where none above 0); unset or garbage (non-positive included) leaves 1
+// (today's behaviour).
 float DenoiseInputScale(float lo) {
   const char* e = std::getenv("RECOMP_RT_DENOISE_SCALE");
   if (!e || !*e) return 1.0f;
   char* end = nullptr;
   const double d = std::strtod(e, &end);
-  if (!end || end == e || *end != '\0' || !std::isfinite(d)) return 1.0f;
+  if (!end || end == e || *end != '\0' || !std::isfinite(d) || d <= 0.0) return 1.0f;
   const double l = std::isfinite(lo) && lo > 0.0f && lo <= 1.0f ? double(lo) : 1.0;
   return float(std::clamp(d, l, 1.0));
 }
@@ -295,8 +296,10 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
   motion_ = depth_ = albedo_ = normal_ = roughness_ = specular_ = hit_ = reactive_ = depth_lit_ = color_in_ = nil;
   set_ = Set{};
   if (!w || !h) return false;
-  const uint32_t iw = std::max(1u, uint32_t(std::lround(double(w) * double(scale_))));
-  const uint32_t ih = std::max(1u, uint32_t(std::lround(double(h) * double(scale_))));
+  // Rounded up: the effective ratio never falls below the scale (and so
+  // never below lo, which the scaler would refuse).
+  const uint32_t iw = std::max(1u, uint32_t(std::ceil(double(w) * double(scale_))));
+  const uint32_t ih = std::max(1u, uint32_t(std::ceil(double(h) * double(scale_))));
   if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, *)) {
     MTLFXTemporalDenoisedScalerDescriptor* sd = [MTLFXTemporalDenoisedScalerDescriptor new];
     sd.colorTextureFormat = color;
