@@ -349,7 +349,7 @@ bool RtDenoiser::Ensure(uint32_t w, uint32_t h, MTLPixelFormat color, bool hit_d
     sd.transparencyOverlayTextureEnabled = NO;
     // Off: preExposure is pinned at 1.0 in EncodeDenoise; auto exposure
     // shifted the whole lit scene ~+2/255 against the un-denoised grading.
-    sd.autoExposureEnabled = NO;
+    sd.autoExposureEnabled = YES;
     sd.outputTextureFormat = color;
     // 1:1 at the (possibly reduced) absolute size; EncodeUpsample makes
     // the full-size output below a scale of 1.
