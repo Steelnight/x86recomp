@@ -6521,8 +6521,16 @@ void main() {
     // clipped) and the denoiser (Apple's 8 x scale^2 at 1:1), 16 for
     // MetalFX.
     jitter_phase_ = (jitter_phase_ + 1) % (FullSizeScene() ? 8 : 16);
-    jitter_[0] = Halton(jitter_phase_ + 1, 2) - 0.5f;
-    jitter_[1] = Halton(jitter_phase_ + 1, 3) - 0.5f;
+    // RECOMP_RT_DENOISE_NO_JITTER=1 (A/B experiment, env-gated): zero the
+    // jitter here, its only assignment point, so every reader (the
+    // projection offset, TAA, the RT passes, the guides and the scaler)
+    // sees unjittered sampling consistently. The phase still cycles
+    // (parity users). A/B only: RT accumulation loses the per-frame
+    // sample variation it converges with.
+    static const char* no_jitter_env = std::getenv("RECOMP_RT_DENOISE_NO_JITTER");
+    const bool no_jitter = no_jitter_env && *no_jitter_env == '1';
+    jitter_[0] = no_jitter ? 0.0f : Halton(jitter_phase_ + 1, 2) - 0.5f;
+    jitter_[1] = no_jitter ? 0.0f : Halton(jitter_phase_ + 1, 3) - 0.5f;
   }
 
   // ---- MetalFX's denoiser of the lit scene (rt_denoise.h)

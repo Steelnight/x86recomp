@@ -114,15 +114,18 @@ kernel void rt_denoise_masks_cs(constant RtDenoiseMaskParams& p [[buffer(0)]],
     // edges keep history from bleeding across a newly drawn object):
     // reactive where this pixel or any neighbour changed, counted only
     // where this pixel itself changed. Neighbours outside the grid are
-    // not changed.
+    // not changed. Bit 1 of p.hit (RECOMP_RT_DENOISE_NO_DILATE, an A/B
+    // knob) skips the dilation: centre-changed only.
     moved = rt_dn_changed(depth, depth_lit, gid, p.size);
     bool reactive_px = moved;
-    if (!reactive_px && gid.x > 0u) reactive_px = rt_dn_changed(depth, depth_lit, gid - uint2(1u, 0u), p.size);
-    if (!reactive_px && gid.x + 1u < p.size.x) reactive_px = rt_dn_changed(depth, depth_lit, gid + uint2(1u, 0u), p.size);
-    if (!reactive_px && gid.y > 0u) reactive_px = rt_dn_changed(depth, depth_lit, gid - uint2(0u, 1u), p.size);
-    if (!reactive_px && gid.y + 1u < p.size.y) reactive_px = rt_dn_changed(depth, depth_lit, gid + uint2(0u, 1u), p.size);
+    if ((p.hit & 2u) == 0u) {
+      if (!reactive_px && gid.x > 0u) reactive_px = rt_dn_changed(depth, depth_lit, gid - uint2(1u, 0u), p.size);
+      if (!reactive_px && gid.x + 1u < p.size.x) reactive_px = rt_dn_changed(depth, depth_lit, gid + uint2(1u, 0u), p.size);
+      if (!reactive_px && gid.y > 0u) reactive_px = rt_dn_changed(depth, depth_lit, gid - uint2(0u, 1u), p.size);
+      if (!reactive_px && gid.y + 1u < p.size.y) reactive_px = rt_dn_changed(depth, depth_lit, gid + uint2(0u, 1u), p.size);
+    }
     reactive.write(half4(reactive_px ? 1.0h : 0.0h), gid);
-    float d = p.hit != 0u ? float(hit.read(rt_dn_at(hit, gid, p.size)).r) : 0.0;
+    float d = (p.hit & 1u) != 0u ? float(hit.read(rt_dn_at(hit, gid, p.size)).r) : 0.0;
     hit_out.write(half4(half(d > 0.0 ? d : p.sky_distance)), gid);
   }
   const uint n = simd_sum(moved ? 1u : 0u);
@@ -292,6 +295,7 @@ std::unique_ptr<RtDenoiser> RtDenoiser::Make(id<MTLDevice> dev, std::string* why
   m->dev_ = dev;
   m->scale_ = DenoiseInputScale();
   if (const char* rs = std::getenv("RECOMP_RT_DENOISE_ROUGHNESS_SQUARE")) m->rough_square_ = *rs == '1';
+  if (const char* nd = std::getenv("RECOMP_RT_DENOISE_NO_DILATE")) m->no_dilate_ = *nd == '1';
   NSError* err = nil;
   id<MTLLibrary> lib = [dev newLibraryWithSource:@(kRtDenoiseMsl) options:nil error:&err];
   if (lib) {
@@ -459,14 +463,16 @@ void RtDenoiser::EncodeMasks(id<MTLCommandBuffer> cmd, const Set& t, id<MTLTextu
   if (!t.scaler || !depth || !counts) return;
   const uint32_t iw = t.iw ? t.iw : t.w, ih = t.ih ? t.ih : t.h;
   if (!iw || !ih) return;
-  RtDenoiseMaskParams q{{iw, ih}, kRtReflectionSkyDistance, t.hit_on && hit ? 1u : 0u};
+  // Flags: bit 0 a hit texture is bound, bit 1 no reactive dilation.
+  RtDenoiseMaskParams q{{iw, ih}, kRtReflectionSkyDistance,
+                        (t.hit_on && hit ? 1u : 0u) | (no_dilate_ ? 2u : 0u)};
   id<MTLComputeCommandEncoder> e = TimedCompute(cmd, "denoise mask");
   [e setComputePipelineState:mask_pipe_];
   [e setBytes:&q length:sizeof q atIndex:0];
   [e setBuffer:counts offset:offset atIndex:1];
   [e setTexture:depth atIndex:0];
   [e setTexture:t.depth_lit atIndex:1];
-  [e setTexture:q.hit ? hit : t.roughness atIndex:2];  // (unread without one)
+  [e setTexture:(q.hit & 1u) ? hit : t.roughness atIndex:2];  // (unread without one)
   [e setTexture:t.reactive atIndex:3];
   [e setTexture:t.hit atIndex:4];
   [e dispatchThreads:MTLSizeMake(iw, ih, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
