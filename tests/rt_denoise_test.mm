@@ -8,8 +8,9 @@
 // (macOS 26, Apple9; else exit 77 after the rest): the scaler made at 1:1
 // (its scales logged); the guides' kernel (albedo, decoded normal,
 // roughness, specular albedo with the Fresnel of the pixel's view
-// direction) and the masks' (reactive where the depth changed, counted; the
-// hit distance, the sky's where none) against CPU references; a static
+// direction) and the masks' (reactive where the depth changed or a
+// neighbour's did, the changed pixels themselves counted; the hit
+// distance, the sky's where none) against CPU references; a static
 // scene with noise denoised over frames (its mean kept, its variance down);
 // a pattern panning by a known motion followed without a ghost; a reset
 // dropping the history.
@@ -391,14 +392,16 @@ int GuideChecks(const Gpu& g, RtDenoiser* dn) {
   for (uint32_t y = 0; y < kH; y++)
     for (uint32_t x = 0; x < kW; x++) {
       const bool in = x >= 10 && x < 20 && y >= 20 && y < 30;
-      wrong += re[y * kW + x] != (in ? 255 : 0);
+      // Dilated one pixel in the four directions (no corners).
+      const bool dil = in || ((x == 9 || x == 20) && y >= 20 && y < 30) || ((y == 19 || y == 30) && x >= 10 && x < 20);
+      wrong += re[y * kW + x] != (dil ? 255 : 0);
       const float want = x >= kW / 2 ? 5.0f : kRtReflectionSkyDistance;
       hit_wrong += ho[y * kW + x] != want;
     }
   const uint32_t counted = *static_cast<const uint32_t*>(counts.contents);
   std::snprintf(what, sizeof what,
-                "masks: reactive where the depth changed (%d pixels wrong, %u counted of 100), the hit distance or "
-                "the sky's (%d wrong)",
+                "masks: reactive where the depth changed or dilated (%d pixels wrong, %u counted of 100 centre), the "
+                "hit distance or the sky's (%d wrong)",
                 wrong, counted, hit_wrong);
   fails += Check(wrong == 0 && counted == 100 && hit_wrong == 0, what);
   return fails;

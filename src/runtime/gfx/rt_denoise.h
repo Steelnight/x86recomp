@@ -30,7 +30,8 @@
 //   or a ray missed, kRtReflectionSkyDistance: the game's own environment
 //   map, far away);
 // - a reactive mask: 1 where the depth changed between the lighting and the
-//   denoise (people, vehicles, anything drawn forward that writes depth:
+//   denoise or a four-neighbour's did (dilated one pixel: people, vehicles,
+//   anything drawn forward that writes depth:
 //   their pixels have the G-buffer of what is behind them and no motion of
 //   their own, so MetalFX is told to keep no history there), else 0;
 // - the camera split into world to view and view to clip (RtSplitCamera),

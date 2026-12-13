@@ -48,6 +48,12 @@ float3 rt_dn_world(constant RtDenoiseGuideParams& p, float x, float y, float z) 
   const float4 h = p.inv_view_proj * float4(x, y, z, 1.0);
   return h.xyz / h.w;
 }
+// Whether the depth changed at gid (of a size-sized grid) between depth
+// (read scaled to the grid) and the depth the guides kept there.
+template <typename D, typename T>
+bool rt_dn_changed(D depth, T depth_lit, uint2 gid, uint2 size) {
+  return depth.read(rt_dn_at(depth, gid, size)) != depth_lit.read(gid).r;
+}
 kernel void rt_denoise_guides_cs(constant RtDenoiseGuideParams& p [[buffer(0)]],
                                  texture2d<float, access::read> albedo [[texture(0)]],
                                  texture2d<float, access::read> normal [[texture(1)]],
@@ -68,14 +74,24 @@ kernel void rt_denoise_guides_cs(constant RtDenoiseGuideParams& p [[buffer(0)]],
   const float spec = s[p.spec_channel & 3u], gloss = s[p.gloss_channel & 3u];
   const float e = p.exponent_scale * gloss * gloss;
   out_roughness.write(half4(half(sqrt(2.0 / (e + 2.0)))), gid);
-  // The view direction at the pixel (D3D9's pixel centre, less the jitter).
+  const float d = depth.read(rt_dn_at(depth, gid, p.size));
+  // The view direction at the pixel (D3D9's pixel centre, less the jitter):
+  // one unproject at the pixel's depth (the ray's line at fixed x/y passes
+  // through the camera, so its point minus the camera is the direction,
+  // sky included) instead of the two at z=0 and z=1. The camera is column
+  // 2 of the uploaded matrix (row 2 of the row-vector inverse: the clip
+  // point (0, 0, 1, 0) unprojects to the eye's homogeneous point, where
+  // (0, 0, 0, 1) would be the near plane's centre), normalised like
+  // rt_dn_world's points.
   const float x = 2.0 * (float(gid.x) - p.jitter.x) / float(p.size.x) - 1.0;
   const float y = 1.0 - 2.0 * (float(gid.y) - p.jitter.y) / float(p.size.y);
-  const float3 i = normalize(rt_dn_world(p, x, y, 1.0) - rt_dn_world(p, x, y, 0.0));
+  const float4 cam4 = p.inv_view_proj[2];
+  const float3 cam = cam4.xyz / cam4.w;
+  const float3 i = normalize(rt_dn_world(p, x, y, d) - cam);
   const float c = min(abs(dot(i, n)), 1.0);
   const float f = p.fresnel_min + (1.0 - p.fresnel_min) * pow(1.0 - c, p.fresnel_power);
   out_specular.write(half4(half3(saturate(p.spec_scale * spec * f)), 1.0h), gid);
-  depth_lit.write(float4(depth.read(rt_dn_at(depth, gid, p.size))), gid);
+  depth_lit.write(float4(d), gid);
 }
 kernel void rt_denoise_masks_cs(constant RtDenoiseMaskParams& p [[buffer(0)]],
                                 device atomic_uint* counts [[buffer(1)]],
@@ -88,8 +104,18 @@ kernel void rt_denoise_masks_cs(constant RtDenoiseMaskParams& p [[buffer(0)]],
   const bool in = gid.x < p.size.x && gid.y < p.size.y;
   bool moved = false;
   if (in) {
-    moved = depth.read(rt_dn_at(depth, gid, p.size)) != depth_lit.read(gid).r;
-    reactive.write(half4(moved ? 1.0h : 0.0h), gid);
+    // Dilated by one pixel in the four directions (the changed pixels'
+    // edges keep history from bleeding across a newly drawn object):
+    // reactive where this pixel or any neighbour changed, counted only
+    // where this pixel itself changed. Neighbours outside the grid are
+    // not changed.
+    moved = rt_dn_changed(depth, depth_lit, gid, p.size);
+    bool reactive_px = moved;
+    if (!reactive_px && gid.x > 0u) reactive_px = rt_dn_changed(depth, depth_lit, gid - uint2(1u, 0u), p.size);
+    if (!reactive_px && gid.x + 1u < p.size.x) reactive_px = rt_dn_changed(depth, depth_lit, gid + uint2(1u, 0u), p.size);
+    if (!reactive_px && gid.y > 0u) reactive_px = rt_dn_changed(depth, depth_lit, gid - uint2(0u, 1u), p.size);
+    if (!reactive_px && gid.y + 1u < p.size.y) reactive_px = rt_dn_changed(depth, depth_lit, gid + uint2(0u, 1u), p.size);
+    reactive.write(half4(reactive_px ? 1.0h : 0.0h), gid);
     float d = p.hit != 0u ? float(hit.read(rt_dn_at(hit, gid, p.size)).r) : 0.0;
     hit_out.write(half4(half(d > 0.0 ? d : p.sky_distance)), gid);
   }
