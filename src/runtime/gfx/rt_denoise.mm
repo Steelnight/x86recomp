@@ -77,18 +77,19 @@ kernel void rt_denoise_guides_cs(constant RtDenoiseGuideParams& p [[buffer(0)]],
   out_roughness.write(half4(half(rough)), gid);
   const float d = depth.read(rt_dn_at(depth, gid, p.size));
   // The view direction at the pixel (D3D9's pixel centre, less the jitter):
-  // one unproject at the pixel's depth (the ray's line at fixed x/y passes
-  // through the camera, so its point minus the camera is the direction,
-  // sky included) instead of the two at z=0 and z=1. The camera is column
-  // 2 of the uploaded matrix (row 2 of the row-vector inverse: the clip
-  // point (0, 0, 1, 0) unprojects to the eye's homogeneous point, where
-  // (0, 0, 0, 1) would be the near plane's centre), normalised like
-  // rt_dn_world's points.
+  // one unproject at fixed z=1 (the ray's line at fixed x/y passes through
+  // the camera, so any point on it minus the camera is the direction, and
+  // the far point is well separated from the camera, where the pixel's own
+  // depth could sit on top of it - sky at d~0 with reversed Z) instead of
+  // the two at z=0 and z=1. The camera is column 2 of the uploaded matrix
+  // (row 2 of the row-vector inverse: the clip point (0, 0, 1, 0)
+  // unprojects to the eye's homogeneous point, where (0, 0, 0, 1) would be
+  // the near plane's centre), normalised like rt_dn_world's points.
   const float x = 2.0 * (float(gid.x) - p.jitter.x) / float(p.size.x) - 1.0;
   const float y = 1.0 - 2.0 * (float(gid.y) - p.jitter.y) / float(p.size.y);
   const float4 cam4 = p.inv_view_proj[2];
   const float3 cam = cam4.xyz / cam4.w;
-  const float3 i = normalize(rt_dn_world(p, x, y, d) - cam);
+  const float3 i = normalize(rt_dn_world(p, x, y, 1.0) - cam);
   const float c = min(abs(dot(i, n)), 1.0);
   const float f = p.fresnel_min + (1.0 - p.fresnel_min) * pow(1.0 - c, p.fresnel_power);
   out_specular.write(half4(half3(saturate(p.spec_scale * spec * f)), 1.0h), gid);

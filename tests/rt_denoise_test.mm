@@ -404,6 +404,37 @@ int GuideChecks(const Gpu& g, RtDenoiser* dn) {
                 "hit distance or the sky's (%d wrong)",
                 wrong, counted, hit_wrong);
   fails += Check(wrong == 0 && counted == 100 && hit_wrong == 0, what);
+
+  // The view direction at large eye coordinates (the CPU checks' scene):
+  // the kernel's far unproject minus the camera against the two-point
+  // (z=0 and z=1) reference, through the specular guide. Loose: the
+  // uploaded inverse is float32 at coordinates ~1200. (At the end of
+  // GuideChecks: this run overwrites the guides, which nothing here
+  // reads again.)
+  {
+    Scene big;
+    Camera({1200.5, -830.25, 35}, {1180, -790, 30}, 0.9, 16.0 / 9.0, 0.25, 3000, 0.1, -0.05, big.view, big.proj);
+    Mul4(big.view, big.proj, big.vp);
+    Invert4(big.vp, big.inv);
+    const RtDenoiseGuideParams bp = GuideParams(big, 0.25f, -0.125f);
+    Run(g, ^(id<MTLCommandBuffer> cb) {
+      dn->EncodeGuides(cb, set, b.albedo, b.normal, b.surface, b.depth, bp);
+    });
+    const std::vector<float> sp2 = Halves(Download(g, set.specular, 8));
+    double eb = 0;
+    for (uint32_t y = 0; y < kH; y++)
+      for (uint32_t x = 0; x < kW; x++) {
+        const size_t i = y * kW + x;
+        const V3 n = Unit({b.n[i * 4] / 255.0 * 2 - 1, b.n[i * 4 + 1] / 255.0 * 2 - 1, b.n[i * 4 + 2] / 255.0 * 2 - 1});
+        const float spec = b.su[i * 4] / 255.0f;
+        const double cx = 2.0 * (x - 0.25) / kW - 1, cy = 1.0 - 2.0 * (y + 0.125) / kH;
+        const V3 view = Unit(World(big, cx, cy, 1) - World(big, cx, cy, 0));
+        const float ref = RtDenoiseSpecular(spec, float(Dot(view, n)), 2.0f, 0.25f, 4.0f);
+        for (int k = 0; k < 3; k++) eb = std::max(eb, std::fabs(sp2[i * 4 + k] - double(ref)));
+      }
+    std::snprintf(what, sizeof what, "view direction at large eye coordinates: specular albedo %.4f at most off", eb);
+    fails += Check(eb < 0.02, what);
+  }
   return fails;
 }
 
