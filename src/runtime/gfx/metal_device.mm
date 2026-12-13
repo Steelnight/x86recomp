@@ -6750,14 +6750,17 @@ void main() {
       [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
       [e endEncoding];
       dn->EncodeMasks(cmd_, set, depth, hit, counts, 0);
-      // Below a scale of 1 MetalFX reads the downsampled colour, not the
-      // lit scene (at 1 it reads the lit scene as it is).
-      id<MTLTexture> denoise_color = color;
-      if (dn->Scale() < 1.0f && set.color_in) {
+      // Below a scale of 1 the scaler runs 1:1 at the reduced size (on
+      // the downsampled colour, into out_small) and its output is
+      // upscaled to the full-size out here; at 1 it reads the lit scene
+      // and writes out as it is.
+      if (dn->Scale() < 1.0f && set.color_in && set.out_small) {
         dn->EncodeDownsample(cmd_, set, color);
-        denoise_color = set.color_in;
+        RtDenoiser::EncodeDenoise(cmd_, set, set.color_in, set.out_small, f);
+        dn->EncodeUpsample(cmd_, set, out);
+      } else {
+        RtDenoiser::EncodeDenoise(cmd_, set, color, out, f);
       }
-      RtDenoiser::EncodeDenoise(cmd_, set, denoise_color, out, f);
     });
     // (Both stay held: one by the texture, the other here.)
     id<MTLTexture> old = t->tex;

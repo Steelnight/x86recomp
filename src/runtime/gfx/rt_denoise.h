@@ -1,16 +1,17 @@
 #pragma once
 // MetalFX's denoiser (MTLFXTemporalDenoisedScaler, Objective-C++) over a
 // deferred renderer's lit scene, at the scene's own size (1:1 by default;
-// RECOMP_RT_DENOISE_SCALE below 1 denoises a 2x2-averaged downsample at
-// that input scale and has MetalFX upscale to the scene's size, cheaper at
-// full size), before the game's post-processing, while rays are traced
-// (gfx::Device::RayTracing::denoise). Where: the colour target the lighting
+// RECOMP_RT_DENOISE_SCALE below 1 runs the scaler 1:1 at that reduced
+// absolute size, on a 2x2-averaged downsample of the scene, and upscales
+// its output back to the scene's size here, cheaper at full size and on
+// GPUs whose scaler takes no reduced input scale), before the game's
+// post-processing, while rays are traced (gfx::Device::RayTracing::denoise).
+// Where: the colour target the lighting
 // pass (gfx::RayDenoise, not post_input) draws into is the lit scene; once
 // a frame, before the first draw of a post-process shader the game names
 // that reads that texture (or a whole copy of it), the backend denoises
 // it. Its output takes the texture's place (the two trade places every
-// frame: no copy;
-// MetalFX keeps its history itself).
+// frame: no copy; MetalFX keeps its history itself).
 //
 // What MetalFX is given:
 // - colour: the lit scene as it is then (lighting, and what was drawn over
@@ -128,6 +129,8 @@ class RtDenoiser {
                                        reactive = nil, depth_lit = nil;
     // The downsampled colour (EncodeDownsample's; nil at an input scale of 1).
     __unsafe_unretained id<MTLTexture> color_in = nil;
+    // The scaler's output at a reduced scale (EncodeUpsample's source; nil there).
+    __unsafe_unretained id<MTLTexture> out_small = nil;
     uint32_t w = 0, h = 0;    // the output's: the lit scene's size
     uint32_t iw = 0, ih = 0;  // the input's: w/h at the input scale (the textures above)
     bool hit_on = false;
@@ -136,8 +139,8 @@ class RtDenoiser {
   // Null (why said in *why) where RtDenoiseSupported is false or the
   // kernels do not compile.
   static std::unique_ptr<RtDenoiser> Make(id<MTLDevice> dev, std::string* why);
-  // The input scale (RECOMP_RT_DENOISE_SCALE, clamped to what MetalFX
-  // takes; 1 where unset or garbage).
+  // The input scale (RECOMP_RT_DENOISE_SCALE, clamped to [0.25, 1]; 1
+  // where unset or garbage).
   float Scale() const { return scale_; }
   // Whether the guides square the roughness (RECOMP_RT_DENOISE_ROUGHNESS_SQUARE=1).
   bool RoughnessSquare() const { return rough_square_; }
@@ -179,19 +182,24 @@ class RtDenoiser {
   void EncodeDownsample(id<MTLCommandBuffer> cmd, const Set& s, id<MTLTexture> color) const;
   // The denoise of `color` (Ensure's format, ColorUsage; the set's input
   // size: the lit scene at a scale of 1, its downsample below it) into
-  // `out` (NewOutput's), with the set's motion, depth, guides and masks.
+  // `out` (NewOutput's at a scale of 1, the set's out_small below it),
+  // with the set's motion, depth, guides and masks. The scaler runs at
+  // the input size either way.
   static void EncodeDenoise(id<MTLCommandBuffer> cmd, const Set& s, id<MTLTexture> color, id<MTLTexture> out,
                             const RtDenoiseFrame& f);
+  // The bilinear upsample of the set's out_small (the input size) into
+  // `out_full` (the output size); a no-op at an input scale of 1.
+  void EncodeUpsample(id<MTLCommandBuffer> cmd, const Set& s, id<MTLTexture> out_full) const;
 
  private:
   id<MTLDevice> dev_ = nil;
-  id<MTLComputePipelineState> guide_pipe_ = nil, mask_pipe_ = nil, down_pipe_ = nil;
+  id<MTLComputePipelineState> guide_pipe_ = nil, mask_pipe_ = nil, down_pipe_ = nil, up_pipe_ = nil;
   float scale_ = 1.0f;       // the input scale (Make's RECOMP_RT_DENOISE_SCALE)
   bool rough_square_ = false;  // Make's RECOMP_RT_DENOISE_ROUGHNESS_SQUARE
   // The set's owners.
   id scaler_ = nil;
   id<MTLTexture> motion_ = nil, depth_ = nil, albedo_ = nil, normal_ = nil, roughness_ = nil, specular_ = nil,
-                 hit_ = nil, reactive_ = nil, depth_lit_ = nil, color_in_ = nil;
+                 hit_ = nil, reactive_ = nil, depth_lit_ = nil, color_in_ = nil, out_small_ = nil;
   Set set_;
   MTLPixelFormat color_ = MTLPixelFormatInvalid;
   MTLTextureUsage color_usage_ = 0, output_usage_ = 0;
