@@ -13,7 +13,10 @@
 // distance, the sky's where none) against CPU references; a static
 // scene with noise denoised over frames (its mean kept, its variance down);
 // a pattern panning by a known motion followed without a ghost; a reset
-// dropping the history.
+// dropping the history; the guides again at a large eye and with the
+// roughness squared; and a reduced-input-scale (0.75) smoke run (guides,
+// masks, downsample, denoise to a finite output). The legacy checks force
+// RECOMP_RT_DENOISE_SCALE=1 first, so a shell setting cannot resize them.
 //
 //   rt_denoise_test        (exit 77 without MetalFX's denoiser)
 
@@ -23,6 +26,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -368,6 +372,28 @@ int GuideChecks(const Gpu& g, RtDenoiser* dn) {
                 ea, en, er, es);
   fails += Check(ea < 2e-3 && en < 2e-3 && er < 2e-3 && es < 4e-3, what);
 
+  // The roughness squared (pad[0]=1): RtDenoiseRoughness(gloss)^2 per pixel
+  // (at gloss 1 and exponent 512 that is 0.0039).
+  {
+    RtDenoiseGuideParams p2 = p;
+    p2.pad[0] = 1u;
+    Run(g, ^(id<MTLCommandBuffer> cb) {
+      dn->EncodeGuides(cb, set, b.albedo, b.normal, b.surface, b.depth, p2);
+    });
+    const std::vector<float> ro2 = Halves(Download(g, set.roughness, 2));
+    double er2 = 0;
+    for (uint32_t y = 0; y < kH; y++)
+      for (uint32_t x = 0; x < kW; x++) {
+        const size_t i = y * kW + x;
+        const float gloss = b.su[i * 4 + 1] / 255.0f;
+        const float r0 = RtDenoiseRoughness(gloss, 512.0f);
+        er2 = std::max(er2, double(std::fabs(ro2[i] - r0 * r0)));
+      }
+    const float r1 = RtDenoiseRoughness(1.0f, 512.0f);
+    std::snprintf(what, sizeof what, "roughness squared (gloss 1, exponent 512: %.4f): %.4f at most off", r1 * r1, er2);
+    fails += Check(er2 < 2e-3, what);
+  }
+
   // The masks: the depth moved in a 10 x 10 square; hit distances in the
   // right half, none traced in the left.
   std::vector<float> d(kW * kH, 0.5f);
@@ -584,10 +610,79 @@ int DenoiseChecks(const Gpu& g, RtDenoiser* dn) {
   return fails;
 }
 
+// A reduced input scale (0.75): a second denoiser made at that scale, its
+// inputs at 48 x 48, one frame of a flat scene through guides, masks, the
+// downsample and the denoise into a 64 x 64 output (motion and jitter in
+// input-pixel units), the output finite and around the input's grey.
+int ScaledChecks(const Gpu& g) {
+  ::setenv("RECOMP_RT_DENOISE_SCALE", "0.75", 1);
+  std::string why;
+  std::unique_ptr<RtDenoiser> dn = RtDenoiser::Make(g.dev, &why);
+  ::setenv("RECOMP_RT_DENOISE_SCALE", "1", 1);
+  int fails = Check(dn != nullptr, ("the scaled denoiser's kernels" + (dn ? std::string() : ": " + why)).c_str());
+  if (!dn) return fails;
+  const bool made = dn->Ensure(kW, kH, MTLPixelFormatRGBA16Float, true);
+  const RtDenoiser::Set set = dn->Current();
+  char what[200];
+  std::snprintf(what, sizeof what, "scaled scaler: input %ux%u, output %ux%u, colour-in %s", set.iw, set.ih, set.w, set.h,
+                set.color_in ? "made" : "missing");
+  fails += Check(made && set.w == kW && set.h == kH && set.iw == 48 && set.ih == 48 && set.color_in != nil, what);
+  if (!made || !set.color_in) return fails;
+  id<MTLTexture> color = Texture(g, MTLPixelFormatRGBA16Float, kW, kH, dn->ColorUsage() | MTLTextureUsageShaderRead);
+  id<MTLTexture> out = dn->NewOutput(MTLTextureUsageShaderRead);
+  fails += Check(color && out && out.width == kW && out.height == kH, "scaled: an output at the output size");
+  if (!color || !out) return fails;
+  std::vector<float> grey(kW * kH * 4);
+  for (uint32_t i = 0; i < kW * kH; i++) grey[i * 4] = grey[i * 4 + 1] = grey[i * 4 + 2] = 0.5f, grey[i * 4 + 3] = 1.0f;
+  const std::vector<__fp16> ch = ToHalves(grey);
+  Upload(g, color, ch.data(), 8);
+  const std::vector<__fp16> mv = ToHalves(std::vector<float>(size_t(set.iw) * set.ih * 2, 0.0f));
+  Upload(g, set.motion, mv.data(), 4);
+  const std::vector<float> dep(size_t(set.iw) * set.ih, 0.5f);
+  Upload(g, set.depth, dep.data(), 4);
+  id<MTLBuffer> counts = [g.dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+  std::memset(counts.contents, 0, 16);
+  const Scene sc = MakeScene();
+  GBuffer b = MakeGBuffer(g, false, 0.5f);
+  RtDenoiseFrame f;
+  std::memcpy(f.view, sc.view, sizeof f.view);
+  std::memcpy(f.proj, sc.proj, sizeof f.proj);
+  f.depth_reversed = false;
+  f.reset = true;
+  f.jitter[0] = 0.25f * 0.75f;   // the scene's jitter (output pixels) at input units
+  f.jitter[1] = -0.125f * 0.75f;
+  f.motion_scale[0] = float(set.iw);
+  f.motion_scale[1] = float(set.ih);
+  const RtDenoiseGuideParams p = GuideParams(sc, 0.25f, -0.125f);
+  RtDenoiser* d = dn.get();
+  id<MTLTexture> cin = set.color_in;
+  Run(g, ^(id<MTLCommandBuffer> cb) {
+    d->EncodeGuides(cb, set, b.albedo, b.normal, b.surface, b.depth, p);
+    d->EncodeMasks(cb, set, b.depth, nil, counts, 0);
+    d->EncodeDownsample(cb, set, color);
+    RtDenoiser::EncodeDenoise(cb, set, cin, out, f);
+  });
+  const std::vector<float> all = Halves(Download(g, out, 8));
+  double mean = 0;
+  int bad = 0;
+  for (uint32_t i = 0; i < kW * kH; i++) {
+    bad += !std::isfinite(all[size_t(i) * 4]);
+    mean += all[size_t(i) * 4];
+  }
+  mean /= double(kW * kH);
+  std::snprintf(what, sizeof what, "scaled smoke: output mean %.4f, %d non-finite reds", mean, bad);
+  fails += Check(bad == 0 && mean > 0.25 && mean < 0.75, what);
+  return fails;
+}
+
 }  // namespace
 
 int main() {
   @autoreleasepool {
+    // (The legacy checks index the denoiser's textures at 64 x 64: a shell
+    // RECOMP_RT_DENOISE_SCALE must not resize them. ScaledChecks sets its
+    // own for its Make.)
+    ::setenv("RECOMP_RT_DENOISE_SCALE", "1", 1);
     int fails = CpuChecks();
     Gpu g{MTLCreateSystemDefaultDevice(), nil};
     if (!g.dev) {
@@ -614,6 +709,7 @@ int main() {
     if (!made) return 1;
     fails += GuideChecks(g, dn.get());
     fails += DenoiseChecks(g, dn.get());
+    fails += ScaledChecks(g);
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
   }
