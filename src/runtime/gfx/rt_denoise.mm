@@ -296,6 +296,7 @@ std::unique_ptr<RtDenoiser> RtDenoiser::Make(id<MTLDevice> dev, std::string* why
   m->scale_ = DenoiseInputScale();
   if (const char* rs = std::getenv("RECOMP_RT_DENOISE_ROUGHNESS_SQUARE")) m->rough_square_ = *rs == '1';
   if (const char* nd = std::getenv("RECOMP_RT_DENOISE_NO_DILATE")) m->no_dilate_ = *nd == '1';
+  if (const char* dj = std::getenv("RECOMP_RT_DENOISE_DECOUPLE_JITTER")) m->decoupled_jitter_ = *dj == '1';
   NSError* err = nil;
   id<MTLLibrary> lib = [dev newLibraryWithSource:@(kRtDenoiseMsl) options:nil error:&err];
   if (lib) {
